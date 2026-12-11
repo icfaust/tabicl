@@ -64,6 +64,21 @@ class MgrConfig:
     - ``use_async``: Use async device-to-host transfers with backend stream/event
       primitives when available (falls back to synchronous copy otherwise).
     - ``async_depth``: Max pending async copies before blocking.
+
+    **CPU execution:**
+
+    - ``cpu_batch_size``: On CPU, process the batch dimensions in chunks of at most
+      this many units (stage 1: feature-group sequences; stage 2: rows) so that the
+      intermediates stay in cache. Exact, since the units are independent. None runs
+      everything at once (the previous behaviour). Ignored on accelerators, and
+      must stay None for stage 3, where rows attend to each other.
+    - ``amp_dtype``: Autocast dtype when ``use_amp`` is True (``"float16"`` or
+      ``"bfloat16"``). None uses the device default (bfloat16 on CPU).
+    - ``compile``: Run the stage's per-chunk computation through ``torch.compile``
+      (stage 1: its set transformer; stage 2: the row transformer). Ignored for stage 3.
+    - ``skip_cls_slots``: Stage 1 only. Do not run the set transformer on the reserved
+      class-token slots, which stage 2 overwrites; zeros are placed there instead.
+      Exact. CPU execution only; ignored by stages 2 and 3, and by the KV-cache paths.
     """
 
     _ALLOWED_KEYS = {
@@ -93,6 +108,11 @@ class MgrConfig:
         # Async transfer
         "use_async",
         "async_depth",
+        # CPU execution
+        "cpu_batch_size",
+        "amp_dtype",
+        "compile",
+        "skip_cls_slots",
     }
     _TYPE_SPECS = {
         # General
@@ -177,6 +197,19 @@ class MgrConfig:
             "validator": lambda x: x >= 1,
             "error_msg": "async_depth must be an integer >= 1",
         },
+        # CPU execution
+        "cpu_batch_size": {
+            "expected_type": (type(None), int),
+            "validator": lambda x: x is None or x >= 1,
+            "error_msg": "cpu_batch_size must be None or an integer >= 1",
+        },
+        "amp_dtype": {
+            "expected_type": (type(None), str, torch.dtype),
+            "validator": lambda x: x in (None, "float16", "bfloat16", torch.float16, torch.bfloat16),
+            "error_msg": "amp_dtype must be None, 'float16', 'bfloat16', torch.float16 or torch.bfloat16",
+        },
+        "compile": {"expected_type": bool, "validator": None, "error_msg": "compile must be a boolean"},
+        "skip_cls_slots": {"expected_type": bool, "validator": None, "error_msg": "skip_cls_slots must be a boolean"},
     }
 
     def __init__(self, **kwargs):
@@ -289,6 +322,11 @@ class InferenceConfig:
                 # Async transfer
                 use_async=True,
                 async_depth=4,
+                # CPU execution
+                cpu_batch_size=4,
+                amp_dtype=None,
+                compile=False,
+                skip_cls_slots=True,
             )
         elif not isinstance(self.COL_CONFIG, MgrConfig):
             raise TypeError(f"COL_CONFIG must be a dict or MgrConfig, got {type(self.COL_CONFIG)}")
@@ -323,6 +361,11 @@ class InferenceConfig:
                 # Async transfer
                 use_async=True,
                 async_depth=4,
+                # CPU execution
+                cpu_batch_size=512,
+                amp_dtype=None,
+                compile=False,
+                skip_cls_slots=True,
             )
         elif not isinstance(self.ROW_CONFIG, MgrConfig):
             raise TypeError(f"ROW_CONFIG must be a dict or MgrConfig, got {type(self.ROW_CONFIG)}")
@@ -357,6 +400,11 @@ class InferenceConfig:
                 # Async transfer
                 use_async=True,
                 async_depth=4,
+                # CPU execution
+                cpu_batch_size=None,
+                amp_dtype=None,
+                compile=False,
+                skip_cls_slots=True,
             )
         elif not isinstance(self.ICL_CONFIG, MgrConfig):
             raise TypeError(f"ICL_CONFIG must be a dict or MgrConfig, got {type(self.ICL_CONFIG)}")

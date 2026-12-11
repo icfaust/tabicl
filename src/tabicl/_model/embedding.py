@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List, Optional, Union, Literal
+from typing import Callable, List, Optional, Union, Literal
 from collections import OrderedDict
 import math
 
@@ -338,7 +338,12 @@ class ColEmbedding(nn.Module):
         return (y.long() // divisor) % bases[digit_idx]
 
     def _compute_embeddings(
-        self, features: Tensor, train_size: int, y_train: Optional[Tensor] = None, embed_with_test: bool = False
+        self,
+        features: Tensor,
+        train_size: int,
+        y_train: Optional[Tensor] = None,
+        embed_with_test: bool = False,
+        tf_col: Optional[Callable[..., Tensor]] = None,
     ) -> Tensor:
         """Feature embedding using a shared set transformer.
 
@@ -363,16 +368,22 @@ class ColEmbedding(nn.Module):
             If True, inducing points attend to all samples (train + test).
             If False, inducing points only attend to training samples.
 
+        tf_col : Optional[Callable], default=None
+            Replacement for ``self.tf_col`` with the same signature (e.g. a compiled
+            version). None uses ``self.tf_col``.
+
         Returns
         -------
         Tensor
             Embeddings of shape (..., T, E) where E is the embedding dimension.
         """
+        if tf_col is None:
+            tf_col = self.tf_col
 
         src = self.in_linear(features)  # (..., T, in_dim) -> (..., T, E)
 
         if not self.target_aware:
-            src = self.tf_col(src, train_size=None if embed_with_test else train_size)
+            src = tf_col(src, train_size=None if embed_with_test else train_size)
         else:
             assert y_train is not None, "y_train must be provided when target_aware=True."
 
@@ -387,7 +398,7 @@ class ColEmbedding(nn.Module):
                 else:
                     y_emb = self.y_encoder(y_train.unsqueeze(-1))
                 src[..., :train_size, :] = src[..., :train_size, :] + y_emb
-                src = self.tf_col(src, train_size=None if embed_with_test else train_size)
+                src = tf_col(src, train_size=None if embed_with_test else train_size)
             else:
                 # Mixed-radix ensembling for many-class classification
                 if not self.mixed_radix_ensemble:
@@ -407,7 +418,7 @@ class ColEmbedding(nn.Module):
                     y_digit = self._extract_mixed_radix_digit(y_train, digit_idx, bases)
                     y_emb = self.y_encoder(y_digit.float())
                     src_with_y[..., :train_size, :] = src[..., :train_size, :] + y_emb
-                    src_accum = src_accum + self.tf_col(src_with_y, train_size=None if embed_with_test else train_size)
+                    src_accum = src_accum + tf_col(src_with_y, train_size=None if embed_with_test else train_size)
 
                 src = src_accum / num_digits
 
@@ -517,6 +528,39 @@ class ColEmbedding(nn.Module):
 
         return embeddings.transpose(1, 2)  # (B, T, H+C, E)
 
+    def _tf_col_fn(self) -> Optional[Callable[..., Tensor]]:
+        """The set transformer to use at inference: compiled if the manager's ``compile`` is set.
+
+        Only the set transformer is compiled, not the whole embedding step (which also
+        holds the in-place label addition and a data-dependent class count).
+        """
+        if not self.inference_mgr.compile:
+            return None
+        return self.inference_mgr.compiled(self.tf_col.forward, key="tf_col")
+
+    def _skip_cls_slots(self) -> bool:
+        """Whether to skip the reserved class-token slots (CPU execution only).
+
+        On accelerators the stage-1 output may be offloaded to pinned memory or disk;
+        re-assembling it with the slots would allocate a second full-size copy there.
+        """
+        mgr = self.inference_mgr
+        return mgr.skip_cls_slots and self.reserve_cls_tokens > 0 and mgr.exe_device.type == "cpu"
+
+    def _prepend_cls_slots(self, embeddings: Tensor, dim: int) -> Tensor:
+        """Insert the reserved class-token slots (zeros) in front of ``dim``.
+
+        Used when ``skip_cls_slots`` is set: the slots are never computed, because the
+        row interactor overwrites them with its class tokens.
+        """
+        C = self.reserve_cls_tokens
+        shape = list(embeddings.shape)
+        n = shape[dim]
+        shape[dim] = n + C
+        out = embeddings.new_zeros(shape)
+        out.narrow(dim, C, n).copy_(embeddings)
+        return out
+
     def _inference_forward(
         self,
         X: Tensor,
@@ -582,18 +626,19 @@ class ColEmbedding(nn.Module):
     ) -> Tensor:
         """Inference path when feature grouping is enabled."""
 
+        skip = self._skip_cls_slots()
         X = self.feature_grouping(X)  # (B, T, G, group_size)
-        if self.reserve_cls_tokens > 0:
+        if self.reserve_cls_tokens > 0 and not skip:
             X = F.pad(X, (0, 0, self.reserve_cls_tokens, 0), value=-100.0)
 
-        features = X.transpose(1, 2)  # (B, G+C, T, group_size)
+        features = X.transpose(1, 2)  # (B, G+C, T, group_size), or (B, G, T, group_size) when skipping
         if self.target_aware:
             assert y_train is not None, "y_train must be provided when target_aware=True."
             y_train = y_train.unsqueeze(1).expand(-1, features.shape[1], -1)
         else:
             y_train = None
 
-        return self.inference_mgr(
+        embeddings = self.inference_mgr(
             self._compute_embeddings,
             inputs=OrderedDict(
                 [
@@ -601,9 +646,11 @@ class ColEmbedding(nn.Module):
                     ("train_size", train_size),
                     ("y_train", y_train),
                     ("embed_with_test", embed_with_test),
+                    ("tf_col", self._tf_col_fn()),
                 ]
             ),
         )
+        return self._prepend_cls_slots(embeddings, dim=1) if skip else embeddings
 
     def _inference_without_feature_group(
         self,
@@ -615,9 +662,11 @@ class ColEmbedding(nn.Module):
     ) -> Tensor:
         """Inference path when feature grouping is disabled."""
 
+        skip = self._skip_cls_slots()
+        C = 0 if skip else self.reserve_cls_tokens
         if feature_shuffles is None:
-            if self.reserve_cls_tokens > 0:
-                X = F.pad(X, (self.reserve_cls_tokens, 0), value=-100.0)
+            if C > 0:
+                X = F.pad(X, (C, 0), value=-100.0)
 
             features = X.transpose(1, 2).unsqueeze(-1)  # (B, H+C, T, 1)
             if self.target_aware:
@@ -634,15 +683,18 @@ class ColEmbedding(nn.Module):
                         ("train_size", train_size),
                         ("y_train", y_train),
                         ("embed_with_test", embed_with_test),
+                        ("tf_col", self._tf_col_fn()),
                     ]
                 ),
             )
+            if skip:
+                embeddings = self._prepend_cls_slots(embeddings, dim=1)
         else:
             # Shuffle optimisation: compute once, reorder for each table
             B = X.shape[0]
             first_table = X[0]
-            if self.reserve_cls_tokens > 0:
-                first_table = F.pad(first_table, (self.reserve_cls_tokens, 0), value=-100.0)
+            if C > 0:
+                first_table = F.pad(first_table, (C, 0), value=-100.0)
 
             features = first_table.transpose(0, 1).unsqueeze(-1)  # (H+C, T, 1)
             if self.target_aware:
@@ -659,20 +711,31 @@ class ColEmbedding(nn.Module):
                         ("train_size", train_size),
                         ("y_train", y_first),
                         ("embed_with_test", embed_with_test),
+                        ("tf_col", self._tf_col_fn()),
                     ]
                 ),
                 output_repeat=B,
             )
 
             # Apply shuffles for tables after the first one
-            embeddings = first_embeddings.unsqueeze(0).repeat(B, 1, 1, 1)  # (B, H+C, T, E)
             first_pattern = feature_shuffles[0]
-            for i in range(1, B):
-                mapping = self.map_feature_shuffle(first_pattern, feature_shuffles[i])
-                if self.reserve_cls_tokens > 0:
-                    mapping = [m + self.reserve_cls_tokens for m in mapping]
-                    mapping = list(range(self.reserve_cls_tokens)) + mapping
-                embeddings[i] = first_embeddings[mapping]
+            if skip:
+                # (B, H+C, T, E) with zero class-token slots in front of the real features
+                Cr = self.reserve_cls_tokens
+                H = first_embeddings.shape[0]
+                embeddings = first_embeddings.new_zeros((B, H + Cr, *first_embeddings.shape[1:]))
+                embeddings[0, Cr:] = first_embeddings
+                for i in range(1, B):
+                    mapping = self.map_feature_shuffle(first_pattern, feature_shuffles[i])
+                    embeddings[i, Cr:] = first_embeddings[mapping]
+            else:
+                embeddings = first_embeddings.unsqueeze(0).repeat(B, 1, 1, 1)  # (B, H+C, T, E)
+                for i in range(1, B):
+                    mapping = self.map_feature_shuffle(first_pattern, feature_shuffles[i])
+                    if self.reserve_cls_tokens > 0:
+                        mapping = [m + self.reserve_cls_tokens for m in mapping]
+                        mapping = list(range(self.reserve_cls_tokens)) + mapping
+                    embeddings[i] = first_embeddings[mapping]
 
         return embeddings
 

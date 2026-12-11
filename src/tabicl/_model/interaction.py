@@ -247,7 +247,7 @@ class RowInteraction(nn.Module):
             embeddings = embeddings.detach()
         embeddings[:, :, : self.num_cls] = cls_tokens.to(embeddings.device)
         representations = self.inference_mgr(
-            self._aggregate_embeddings, inputs=OrderedDict([("embeddings", embeddings)])
+            self.inference_mgr.compiled(self._aggregate_embeddings), inputs=OrderedDict([("embeddings", embeddings)])
         )
 
         return representations  # (B, T, C*E)

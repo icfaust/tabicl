@@ -683,6 +683,11 @@ class InferenceManager:
         # Async options
         use_async: bool = True,
         async_depth: int = 4,
+        # CPU execution options
+        cpu_batch_size: Optional[int] = None,
+        amp_dtype: Optional[Union[str, torch.dtype]] = None,
+        compile: bool = False,
+        skip_cls_slots: bool = True,
     ):
         """Configure inference parameters. Must be called before using InferenceManager.
 
@@ -779,6 +784,20 @@ class InferenceManager:
         async_depth : int, default=4
             Maximum number of pending async copies before blocking. Higher values
             can improve throughput but increase memory usage for pinned buffers.
+
+        cpu_batch_size : Optional[int], default=None
+            On CPU, split the batch dimensions into chunks of at most this many
+            elements (exact for independent units). None processes everything at once.
+
+        amp_dtype : Optional[Union[str, torch.dtype]], default=None
+            Autocast dtype used when ``use_amp`` is True. None uses the device default.
+
+        compile : bool, default=False
+            Whether callers should run their per-chunk computation through
+            ``torch.compile`` (see :meth:`compiled`).
+
+        skip_cls_slots : bool, default=True
+            Read by the column embedder: skip computing the reserved class-token slots.
         """
         self.min_batch_size = int(min_batch_size)
         self.safety_factor = float(safety_factor)
@@ -804,6 +823,16 @@ class InferenceManager:
         # Async settings
         self.use_async = bool(use_async)
         self.async_depth = max(1, int(async_depth))
+
+        # CPU execution settings
+        self.cpu_batch_size = None if cpu_batch_size is None else max(1, int(cpu_batch_size))
+        if isinstance(amp_dtype, str):
+            amp_dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16}[amp_dtype]
+        self.amp_dtype = amp_dtype
+        self.compile = bool(compile)
+        self.skip_cls_slots = bool(skip_cls_slots)
+        if not hasattr(self, "_compiled_fns"):
+            self._compiled_fns: Dict[Any, Callable] = {}
 
         # Normalize offload mode
         self.offload_mode = self._normalize_offload(offload)
@@ -1308,9 +1337,55 @@ class InferenceManager:
         """Execute forward function with no_grad and optional AMP."""
         with torch.no_grad(), flash_attn3_toggle(self.use_fa3):
             if self.use_amp:
-                with torch.autocast(device_type=self.exe_device.type):
+                with torch.autocast(device_type=self.exe_device.type, dtype=self.amp_dtype):
                     return forward_fn(**inputs)
             return forward_fn(**inputs)
+
+    def compiled(self, fn: Callable, key: Any = None) -> Callable:
+        """Return ``torch.compile(fn)`` if ``compile`` is enabled, else ``fn``.
+
+        Compiled functions are cached per manager under ``key`` (default: the
+        underlying function of a bound method), so repeated calls reuse them.
+        """
+        if not self.compile:
+            return fn
+        if key is None:
+            key = getattr(fn, "__func__", fn)
+        if key not in self._compiled_fns:
+            self._compiled_fns[key] = torch.compile(fn, dynamic=True)
+        return self._compiled_fns[key]
+
+    def _run_cpu_chunked(self, forward_fn: Callable[..., Tensor], inputs: OrderedDict[str, Any]) -> Tensor:
+        """Run ``forward_fn`` on CPU over chunks of the batch dimensions.
+
+        The first input's leading dimensions (all but the last two) are split so that
+        each chunk holds at most ``cpu_batch_size`` elements; every tensor input is
+        sliced the same way. The results are written into one preallocated output.
+        Exact when the batch elements are independent, which holds for stages 1
+        (feature groups) and 2 (rows). Falls back to a single pass when inputs carry
+        a KV cache or nothing needs to be split.
+        """
+        first_value = next(iter(inputs.values()))
+        if (
+            not isinstance(first_value, torch.Tensor)
+            or first_value.dim() < 3
+            or any(isinstance(v, KVCache) for v in inputs.values())
+        ):
+            return self._run_forward(forward_fn, self._prepare_inputs(inputs))
+
+        *batch_dims, seq_len, _ = first_value.shape
+        if math.prod(batch_dims) <= self.cpu_batch_size:
+            return self._run_forward(forward_fn, self._prepare_inputs(inputs))
+
+        split_sizes = self.compute_split_sizes(tuple(batch_dims), self.cpu_batch_size)
+        output = None
+        for batch_dict, indices in self.create_multidim_batches(inputs, tuple(batch_dims), split_sizes):
+            out = self._run_forward(forward_fn, batch_dict)
+            if output is None:
+                shape = (*batch_dims, *out.shape[len(batch_dims) :])
+                output = torch.empty(shape, dtype=out.dtype, device=out.device)
+            output[indices] = out
+        return output
 
     def __call__(
         self,
@@ -1358,8 +1433,9 @@ class InferenceManager:
 
         Notes
         -----
-        - For CPU execution, batching is not supported and the forward runs once
-          via ``_run_forward`` (optional AMP + input preparation).
+        - For CPU execution there is no memory-based batching. The forward runs once
+          via ``_run_forward`` (optional AMP + input preparation), or in fixed chunks
+          of ``cpu_batch_size`` elements when that is set.
         - Accelerator backends with a usable memory query (CUDA, XPU, and MPS via
           an approximate free-memory estimate) use auto-batching and OOM recovery.
         - When OOM occurs, batch size is halved and inference is retried.
@@ -1385,6 +1461,8 @@ class InferenceManager:
         # CPU: no accelerator memory APIs for safe batch sizing; still route
         # through _run_forward so AMP/no_grad wrapping stays consistent.
         if self.exe_device.type == "cpu":
+            if self.cpu_batch_size is not None:
+                return self._run_cpu_chunked(forward_fn, inputs)
             return self._run_forward(forward_fn, self._prepare_inputs(inputs))
 
         # Extract shape/dtype info
